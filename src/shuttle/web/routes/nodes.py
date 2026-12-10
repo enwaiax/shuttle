@@ -128,6 +128,23 @@ async def update_node(
 
     update_data = body.model_dump(exclude_unset=True)
 
+    # Validate name uniqueness when renaming
+    if "name" in update_data and update_data["name"] is not None:
+        cleaned_name = update_data["name"].strip()
+        if not cleaned_name:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Node name cannot be empty",
+            )
+        update_data["name"] = cleaned_name
+        if cleaned_name != node.name:
+            existing = await repo.get_by_name(cleaned_name)
+            if existing is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Node with name '{cleaned_name}' already exists",
+                )
+
     # Encrypt credential if provided
     if "credential" in update_data:
         cred_mgr = _get_cred_mgr()
