@@ -17,13 +17,15 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 import asyncssh
 
 from shuttle.core.proxy import NodeConnectInfo, connect_ssh
+
+NodeLoader = Callable[[str], Awaitable[NodeConnectInfo | None]]
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -77,6 +79,7 @@ class PooledConnection:
     node_id: str
     created_at: float = field(default_factory=time.monotonic)
     last_used_at: float = field(default_factory=time.monotonic)
+    generation: int = 0
 
     def is_expired(self, idle_timeout: float, max_lifetime: float) -> bool:
         """Return True if this connection has exceeded idle or lifetime limits."""
@@ -104,8 +107,13 @@ class ConnectionPool:
         Pool tuning parameters (defaults defined in PoolConfig).
     """
 
-    def __init__(self, config: PoolConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: PoolConfig | None = None,
+        node_loader: NodeLoader | None = None,
+    ) -> None:
         self._config = config or PoolConfig()
+        self._node_loader = node_loader
 
         # Per-node tracking structures guarded by _lock[node_id]
         # _idle[node_id]: deque of idle PooledConnection (LIFO via appendleft/popleft)
@@ -113,6 +121,7 @@ class ConnectionPool:
         self._idle: dict[str, deque[PooledConnection]] = {}
         self._active: dict[str, int] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        self._generations: dict[str, int] = {}
 
         # Registry: node_id -> NodeConnectInfo
         self._registry: dict[str, NodeConnectInfo] = {}
@@ -136,10 +145,62 @@ class ConnectionPool:
             self._locks[node_id] = asyncio.Lock()
             self._idle[node_id] = deque()
             self._active[node_id] = 0
+        self._generations.setdefault(node_id, 0)
 
     def unregister_node(self, node_id: str) -> None:
         """Remove a node from the registry (does not close existing connections)."""
         self._registry.pop(node_id, None)
+
+    async def refresh_node(self, info: NodeConnectInfo) -> bool:
+        """Register or update *info*, evicting idle connections if config changed.
+
+        Returns True if the node was newly registered or its connection config
+        changed; False if the existing registration already matched *info*.
+        """
+        node_id = info.node_id
+        if node_id not in self._locks:
+            self.register_node(info)
+            return True
+
+        lock = self._locks[node_id]
+        async with lock:
+            if self._registry.get(node_id) == info:
+                return False
+
+            # Connection parameters changed: close idle connections and bump
+            # generation so in-flight connections are discarded on release.
+            idle_queue = self._idle[node_id]
+            while idle_queue:
+                pc = idle_queue.popleft()
+                pc.conn.close()
+                async with self._global_lock:
+                    if self._global_active > 0:
+                        self._global_active -= 1
+
+            self._generations[node_id] = self._generations.get(node_id, 0) + 1
+            self._registry[node_id] = info
+            return True
+
+    async def sync_node(self, node_id: str) -> bool:
+        """Reload *node_id* from ``node_loader`` if configured.
+
+        - Newly added node in backing store -> registered immediately.
+        - Modified node -> idle connections evicted and registry updated.
+        - Deleted node -> idle connections closed and node unregistered.
+
+        Returns True if *node_id* is registered after syncing, False otherwise.
+        """
+        if self._node_loader is None:
+            return node_id in self._registry
+
+        info = await self._node_loader(node_id)
+        if info is None:
+            if node_id in self._locks or node_id in self._registry:
+                await self.close_node(node_id)
+            return False
+
+        await self.refresh_node(info)
+        return True
 
     # ------------------------------------------------------------------
     # Public API
@@ -180,12 +241,19 @@ class ConnectionPool:
         RuntimeError
             If the per-node or global connection limit has been reached.
         """
-        if node_id not in self._registry:
+        if self._node_loader is not None:
+            exists = await self.sync_node(node_id)
+            if not exists:
+                raise KeyError(f"Node '{node_id}' is not registered in the pool.")
+        elif node_id not in self._registry:
             raise KeyError(f"Node '{node_id}' is not registered in the pool.")
 
         lock = self._locks[node_id]
 
         async with lock:
+            if node_id not in self._registry:
+                raise KeyError(f"Node '{node_id}' is not registered in the pool.")
+
             # Try to reuse an idle connection
             idle_queue = self._idle[node_id]
             while idle_queue:
@@ -223,48 +291,64 @@ class ConnectionPool:
 
             # Reserve the per-node slot atomically (still inside node lock)
             self._active[node_id] += 1
+            info = self._registry[node_id]
+            generation = self._generations.get(node_id, 0)
 
         # Connection creation happens OUTSIDE the node lock to avoid blocking
         # other coroutines that may want a different idle connection.
         try:
-            info = self._registry[node_id]
             raw_conn = await connect_ssh(info)
-            pc = PooledConnection(conn=raw_conn, node_id=node_id)
+            pc = PooledConnection(
+                conn=raw_conn, node_id=node_id, generation=generation
+            )
             return pc
         except Exception:
             # Unreserve both slots on failure
             async with lock:
-                self._active[node_id] -= 1
+                if node_id in self._active and self._active[node_id] > 0:
+                    self._active[node_id] -= 1
             async with self._global_lock:
-                self._global_active -= 1
+                if self._global_active > 0:
+                    self._global_active -= 1
             raise
 
     async def release(self, pc: PooledConnection) -> None:
         """Return *pc* to the idle pool.
 
-        The connection is only kept if it is still open and has not expired.
+        The connection is only kept if it is still open, has not expired, and
+        still matches the node's current registered configuration.
         """
         node_id = pc.node_id
         lock = self._locks.get(node_id)
 
         if lock is None:
-            # Node was unregistered; just close the connection
+            # Node was closed/unregistered; close the connection and free slot
             pc.conn.close()
+            async with self._global_lock:
+                if self._global_active > 0:
+                    self._global_active -= 1
             return
 
         async with lock:
             # Decrement active count regardless
-            if self._active[node_id] > 0:
+            if node_id in self._active and self._active[node_id] > 0:
                 self._active[node_id] -= 1
 
-            if not pc.conn.is_closed() and not pc.is_expired(
-                self._config.idle_timeout, self._config.max_lifetime
+            is_current = node_id in self._registry and pc.generation == self._generations.get(
+                node_id, 0
+            )
+            if (
+                is_current
+                and not pc.conn.is_closed()
+                and not pc.is_expired(
+                    self._config.idle_timeout, self._config.max_lifetime
+                )
             ):
                 pc.touch()
                 # LIFO: push to front so hot connections are reused first
                 self._idle[node_id].appendleft(pc)
             else:
-                # Connection is dead or expired; close and release global slot
+                # Connection is dead, expired, or from a superseded config
                 pc.conn.close()
                 async with self._global_lock:
                     if self._global_active > 0:
@@ -350,6 +434,10 @@ class ConnectionPool:
                 async with self._global_lock:
                     if self._global_active > 0:
                         self._global_active -= 1
+
+        # Bump generation so any in-flight connections cannot re-enter if
+        # a node with the same name is later registered again.
+        self._generations[node_id] = self._generations.get(node_id, 0) + 1
 
         # Clean up per-node tracking structures
         self._idle.pop(node_id, None)

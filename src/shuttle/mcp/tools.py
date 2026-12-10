@@ -169,6 +169,12 @@ async def _execute_command_logic(
         result = await session_mgr.execute(session_id, command, timeout=timeout)
         stdout = result.get("stdout", "")
         exit_status = result.get("exit_status")
+    except KeyError as exc:
+        # Node may have been removed externally — close the stale session
+        await session_mgr.close(session_id)
+        stdout = f"[ERROR] {exc}"
+        exit_status = -1
+        result = {"stdout": stdout, "exit_status": exit_status}
     except Exception as exc:
         stdout = f"[ERROR] {exc}"
         exit_status = -1
