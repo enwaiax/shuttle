@@ -459,3 +459,159 @@ async def test_close_node_clears_idle_and_registry():
         await pool.release(pc)
     await pool.close_node("test-node")
     assert "test-node" not in pool._registry
+
+
+# ---------------------------------------------------------------------------
+# Dynamic node hot-reload (node_loader / refresh_node / sync_node)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_acquire_hot_loads_new_node_via_loader():
+    """A node added to the backing store after startup is registered on demand."""
+    store: dict[str, NodeConnectInfo] = {}
+
+    async def loader(name: str) -> NodeConnectInfo | None:
+        return store.get(name)
+
+    pool = ConnectionPool(node_loader=loader)
+    # Initially absent
+    with pytest.raises(KeyError):
+        await pool.acquire("new-node")
+
+    # Externally added later
+    store["new-node"] = NodeConnectInfo(
+        node_id="new-node", hostname="10.0.0.99", username="testuser"
+    )
+    mock_conn = make_mock_conn()
+    with patch(
+        "shuttle.core.connection_pool.connect_ssh",
+        new_callable=AsyncMock,
+        return_value=mock_conn,
+    ) as mock_ssh:
+        async with pool.connection("new-node") as pc:
+            assert pc.conn is mock_conn
+
+    mock_ssh.assert_awaited_once()
+    assert mock_ssh.call_args.args[0].hostname == "10.0.0.99"
+    assert "new-node" in pool._registry
+
+
+@pytest.mark.asyncio
+async def test_acquire_reuses_idle_when_loader_config_unchanged():
+    """When loader returns identical NodeConnectInfo, warm idle connections are reused."""
+    info = NodeConnectInfo(node_id="node-a", hostname="10.0.0.1", username="testuser")
+
+    async def loader(name: str) -> NodeConnectInfo | None:
+        return info if name == "node-a" else None
+
+    pool = ConnectionPool(node_loader=loader)
+    mock_conn = make_mock_conn()
+    with patch(
+        "shuttle.core.connection_pool.connect_ssh",
+        new_callable=AsyncMock,
+        return_value=mock_conn,
+    ) as mock_ssh:
+        async with pool.connection("node-a") as pc1:
+            pass
+        async with pool.connection("node-a") as pc2:
+            assert pc2.conn is pc1.conn
+
+    mock_ssh.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_acquire_evicts_idle_and_reconnects_when_loader_config_changed():
+    """Editing a node's host/credentials evicts idle connections and reconnects."""
+    store = {
+        "node-a": NodeConnectInfo(
+            node_id="node-a", hostname="10.0.0.1", username="testuser", password="old"
+        )
+    }
+
+    async def loader(name: str) -> NodeConnectInfo | None:
+        return store.get(name)
+
+    pool = ConnectionPool(node_loader=loader)
+    conn1 = make_mock_conn()
+    conn2 = make_mock_conn()
+
+    with patch(
+        "shuttle.core.connection_pool.connect_ssh",
+        new_callable=AsyncMock,
+        side_effect=[conn1, conn2],
+    ) as mock_ssh:
+        async with pool.connection("node-a") as pc1:
+            assert pc1.conn is conn1
+
+        # Simulate external node edit (new password & host)
+        store["node-a"] = NodeConnectInfo(
+            node_id="node-a", hostname="10.0.0.2", username="testuser", password="new"
+        )
+
+        async with pool.connection("node-a") as pc2:
+            assert pc2.conn is conn2
+
+    conn1.close.assert_called_once()
+    assert mock_ssh.await_count == 2
+    assert mock_ssh.call_args_list[1].args[0].hostname == "10.0.0.2"
+    assert mock_ssh.call_args_list[1].args[0].password == "new"
+
+
+@pytest.mark.asyncio
+async def test_release_discards_inflight_connection_from_superseded_config():
+    """An active connection checked out before a config change must not re-enter idle pool."""
+    pool = ConnectionPool()
+    pool.register_node(
+        NodeConnectInfo(
+            node_id="node-a", hostname="localhost", username="testuser", password="old"
+        )
+    )
+
+    conn1 = make_mock_conn()
+    with patch(
+        "shuttle.core.connection_pool.connect_ssh",
+        new_callable=AsyncMock,
+        return_value=conn1,
+    ):
+        pc = await pool.acquire("node-a")
+
+    changed = await pool.refresh_node(
+        NodeConnectInfo(
+            node_id="node-a", hostname="localhost", username="testuser", password="new"
+        )
+    )
+    assert changed is True
+
+    await pool.release(pc)
+    conn1.close.assert_called_once()
+    assert len(pool._idle["node-a"]) == 0
+    assert pool._global_active == 0
+
+
+@pytest.mark.asyncio
+async def test_acquire_evicts_and_raises_when_node_deleted_from_loader():
+    """Deleting a node in the backing store closes idle connections and raises KeyError."""
+    store: dict[str, NodeConnectInfo] = {"node-a": make_info("node-a")}
+
+    async def loader(name: str) -> NodeConnectInfo | None:
+        return store.get(name)
+
+    pool = ConnectionPool(node_loader=loader)
+    conn1 = make_mock_conn()
+    with patch(
+        "shuttle.core.connection_pool.connect_ssh",
+        new_callable=AsyncMock,
+        return_value=conn1,
+    ):
+        async with pool.connection("node-a"):
+            pass
+
+    del store["node-a"]
+
+    with pytest.raises(KeyError):
+        await pool.acquire("node-a")
+
+    conn1.close.assert_called_once()
+    assert "node-a" not in pool._registry
+    assert pool._global_active == 0

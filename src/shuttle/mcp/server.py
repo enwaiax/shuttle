@@ -25,6 +25,72 @@ from shuttle.mcp.resources import register_resources
 from shuttle.mcp.tools import register_tools
 
 
+def _decrypt_node_credentials(node, cred_mgr: CredentialManager) -> tuple[str | None, str | None]:
+    """Return ``(password, private_key)`` decrypted from *node*."""
+    if not node.encrypted_credential:
+        return None, None
+    decrypted = cred_mgr.decrypt(node.encrypted_credential)
+    if node.auth_type == "key":
+        return None, decrypted
+    return decrypted, None
+
+
+def _build_node_connect_info(
+    node,
+    nodes_by_id: dict,
+    cred_mgr: CredentialManager,
+    _seen: set[str] | None = None,
+) -> NodeConnectInfo | None:
+    """Build NodeConnectInfo with recursive jump host resolution."""
+    if _seen is None:
+        _seen = set()
+    if node.id in _seen:
+        return None  # Prevent circular jump host references
+    _seen.add(node.id)
+
+    password, private_key = _decrypt_node_credentials(node, cred_mgr)
+
+    jump_host_info = None
+    if node.jump_host_id and node.jump_host_id in nodes_by_id:
+        jump_host_info = _build_node_connect_info(
+            nodes_by_id[node.jump_host_id], nodes_by_id, cred_mgr, _seen
+        )
+
+    return NodeConnectInfo(
+        node_id=node.name,
+        hostname=node.host,
+        port=node.port,
+        username=node.username,
+        password=password,
+        private_key=private_key,
+        jump_host=jump_host_info,
+    )
+
+
+def _create_node_loader(session_factory, cred_mgr: CredentialManager):
+    """Create an async loader that resolves a node by name from the DB on demand."""
+
+    async def _load_node(node_name: str) -> NodeConnectInfo | None:
+        async with session_factory() as db_sess:
+            repo = NodeRepo(db_sess)
+            node = await repo.get_by_name(node_name)
+            if node is None:
+                return None
+
+            nodes_by_id = {node.id: node}
+            curr = node
+            while curr.jump_host_id and curr.jump_host_id not in nodes_by_id:
+                jh = await repo.get_by_id(curr.jump_host_id)
+                if jh is None:
+                    break
+                nodes_by_id[jh.id] = jh
+                curr = jh
+
+        return _build_node_connect_info(node, nodes_by_id, cred_mgr)
+
+    return _load_node
+
+
 async def create_mcp_server(
     shuttle_dir: Path | None = None,
     db_url: str | None = None,
@@ -107,60 +173,26 @@ async def create_mcp_server(
     # ── 4. Security guard (rules queried per-call from DB) ──────────
     guard = CommandGuard()
 
-    # ── 5. Connection pool ──────────────────────────────────────────
+    # ── 5. Connection pool + on-demand DB hot-reload ────────────────
+    cred_mgr = CredentialManager(config.shuttle_dir)
+    node_loader = _create_node_loader(session_factory, cred_mgr)
     pool_config = PoolConfig(
         max_per_node=config.pool_max_per_node,
         max_total=config.pool_max_total,
         idle_timeout=float(config.pool_idle_timeout),
         max_lifetime=float(config.pool_max_lifetime),
     )
-    pool = ConnectionPool(config=pool_config)
+    pool = ConnectionPool(config=pool_config, node_loader=node_loader)
 
-    # ── 6. Register nodes ───────────────────────────────────────────
-    cred_mgr = CredentialManager(config.shuttle_dir)
+    # ── 6. Register existing nodes ──────────────────────────────────
     async with session_factory() as db_sess:
         node_repo = NodeRepo(db_sess)
         nodes = await node_repo.list_all()
 
-    # Build a lookup by node ID for jump host resolution
     nodes_by_id = {n.id: n for n in nodes}
-
-    def _build_node_connect_info(node, _seen=None):
-        """Build NodeConnectInfo with recursive jump host resolution."""
-        if _seen is None:
-            _seen = set()
-        if node.id in _seen:
-            return None  # Prevent circular jump host references
-        _seen.add(node.id)
-
-        password = None
-        private_key = None
-        if node.encrypted_credential:
-            decrypted = cred_mgr.decrypt(node.encrypted_credential)
-            if node.auth_type == "key":
-                private_key = decrypted
-            else:
-                password = decrypted
-
-        jump_host_info = None
-        if node.jump_host_id and node.jump_host_id in nodes_by_id:
-            jump_host_info = _build_node_connect_info(
-                nodes_by_id[node.jump_host_id], _seen
-            )
-
-        return NodeConnectInfo(
-            node_id=node.name,
-            hostname=node.host,
-            port=node.port,
-            username=node.username,
-            password=password,
-            private_key=private_key,
-            jump_host=jump_host_info,
-        )
-
     for node in nodes:
         try:
-            info = _build_node_connect_info(node)
+            info = _build_node_connect_info(node, nodes_by_id, cred_mgr)
             if info is not None:
                 pool.register_node(info)
         except Exception:
@@ -259,6 +291,8 @@ async def create_service_app(
 
     # ── Core objects ─────────────────────────────────────────────────
     guard = CommandGuard()
+    cred_mgr = CredentialManager(config.shuttle_dir)
+    node_loader = _create_node_loader(session_factory, cred_mgr)
 
     pool_config = PoolConfig(
         max_per_node=config.pool_max_per_node,
@@ -266,9 +300,7 @@ async def create_service_app(
         idle_timeout=float(config.pool_idle_timeout),
         max_lifetime=float(config.pool_max_lifetime),
     )
-    pool = ConnectionPool(config=pool_config)
-
-    cred_mgr = CredentialManager(config.shuttle_dir)
+    pool = ConnectionPool(config=pool_config, node_loader=node_loader)
     token_store = ConfirmTokenStore()
 
     @asynccontextmanager
@@ -338,42 +370,10 @@ async def create_service_app(
             node_repo = NodeRepo(db_sess)
             nodes = await node_repo.list_all()
 
-        # Build a lookup by node ID for jump host resolution
         nodes_by_id = {n.id: n for n in nodes}
-
-        def _build_node_info(node, _seen=None):
-            if _seen is None:
-                _seen = set()
-            if node.id in _seen:
-                return None
-            _seen.add(node.id)
-
-            pw = None
-            pk = None
-            if node.encrypted_credential:
-                dec = cred_mgr.decrypt(node.encrypted_credential)
-                if node.auth_type == "key":
-                    pk = dec
-                else:
-                    pw = dec
-
-            jh_info = None
-            if node.jump_host_id and node.jump_host_id in nodes_by_id:
-                jh_info = _build_node_info(nodes_by_id[node.jump_host_id], _seen)
-
-            return NodeConnectInfo(
-                node_id=node.name,
-                hostname=node.host,
-                port=node.port,
-                username=node.username,
-                password=pw,
-                private_key=pk,
-                jump_host=jh_info,
-            )
-
         for node in nodes:
             try:
-                info = _build_node_info(node)
+                info = _build_node_connect_info(node, nodes_by_id, cred_mgr)
                 if info is not None:
                     pool.register_node(info)
             except Exception:
