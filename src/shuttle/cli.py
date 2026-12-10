@@ -367,8 +367,42 @@ def node_list() -> None:
 
 
 @node_app.command("edit")
-def node_edit(name: str = typer.Argument(..., help="Node name to edit")) -> None:
-    """Edit an existing SSH node interactively."""
+def node_edit(
+    name: str = typer.Argument(..., help="Node name to edit"),
+    new_name: str | None = typer.Option(
+        None, "--name", "-n", help="New node name"
+    ),
+    host: str | None = typer.Option(None, "--host", "-H", help="New hostname or IP"),
+    port: int | None = typer.Option(None, "--port", "-p", help="New SSH port"),
+    username: str | None = typer.Option(None, "--user", "-u", help="New SSH username"),
+    password: str | None = typer.Option(
+        None, "--password", help="New password (mutually exclusive with --key-file)"
+    ),
+    key_file: str | None = typer.Option(
+        None, "--key-file", "-k", help="Path to new private key file"
+    ),
+) -> None:
+    """Edit an existing SSH node (interactively or via options).
+
+    \b
+    Examples:
+      shuttle node edit myserver                        # interactive
+      shuttle node edit myserver --name prod-web        # rename only
+      shuttle node edit myserver -n prod-web -H 10.0.0.2 -p 2222
+    """
+    if password is not None and key_file is not None:
+        typer.secho(
+            "Cannot specify both --password and --key-file.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    has_flags = any(
+        v is not None for v in (new_name, host, port, username, password, key_file)
+    )
+
+    final_name: list[str] = [name]
 
     async def _edit() -> None:
         from shuttle.core.config import ShuttleConfig
@@ -395,36 +429,167 @@ def node_edit(name: str = typer.Argument(..., help="Node name to edit")) -> None
                 await engine.dispose()
                 raise typer.Exit(1)
 
-            new_host = typer.prompt("Host", default=node.host)
-            new_port = typer.prompt("Port", default=str(node.port))
-            new_username = typer.prompt("Username", default=node.username)
-            change_cred = typer.confirm("Change credentials?", default=False)
+            updates: dict = {}
 
-            updates: dict = {
-                "host": new_host,
-                "port": int(new_port),
-                "username": new_username,
-            }
+            if has_flags:
+                if new_name is not None:
+                    cleaned_name = new_name.strip()
+                    if not cleaned_name:
+                        typer.secho(
+                            "Node name cannot be empty.",
+                            fg=typer.colors.RED,
+                            err=True,
+                        )
+                        await engine.dispose()
+                        raise typer.Exit(1)
+                    if cleaned_name != node.name:
+                        existing = await repo.get_by_name(cleaned_name)
+                        if existing is not None:
+                            typer.secho(
+                                f"Node '{cleaned_name}' already exists.",
+                                fg=typer.colors.RED,
+                                err=True,
+                            )
+                            await engine.dispose()
+                            raise typer.Exit(1)
+                        updates["name"] = cleaned_name
+                        final_name[0] = cleaned_name
 
-            if change_cred:
-                new_auth = typer.prompt(
-                    "Auth type (password/key)", default=node.auth_type
-                )
-                if new_auth == "password":
-                    credential = typer.prompt("Password", hide_input=True)
-                else:
-                    key_path = typer.prompt("Path to private key file")
-                    credential = Path(key_path).expanduser().read_text()
-                cred_mgr = CredentialManager(config.shuttle_dir)
-                updates["auth_type"] = new_auth
-                updates["encrypted_credential"] = cred_mgr.encrypt(credential)
+                if host is not None:
+                    updates["host"] = host
+                if port is not None:
+                    updates["port"] = int(port)
+                if username is not None:
+                    updates["username"] = username
+                if password is not None:
+                    cred_mgr = CredentialManager(config.shuttle_dir)
+                    updates["auth_type"] = "password"
+                    updates["encrypted_credential"] = cred_mgr.encrypt(password)
+                elif key_file is not None:
+                    key_path = Path(key_file).expanduser()
+                    if not key_path.exists():
+                        typer.secho(
+                            f"Key file not found: {key_path}",
+                            fg=typer.colors.RED,
+                            err=True,
+                        )
+                        await engine.dispose()
+                        raise typer.Exit(1)
+                    cred_mgr = CredentialManager(config.shuttle_dir)
+                    updates["auth_type"] = "key"
+                    updates["encrypted_credential"] = cred_mgr.encrypt(
+                        key_path.read_text()
+                    )
+            else:
+                prompted_name = typer.prompt("Name", default=node.name).strip()
+                if not prompted_name:
+                    typer.secho(
+                        "Node name cannot be empty.",
+                        fg=typer.colors.RED,
+                        err=True,
+                    )
+                    await engine.dispose()
+                    raise typer.Exit(1)
+                if prompted_name != node.name:
+                    existing = await repo.get_by_name(prompted_name)
+                    if existing is not None:
+                        typer.secho(
+                            f"Node '{prompted_name}' already exists.",
+                            fg=typer.colors.RED,
+                            err=True,
+                        )
+                        await engine.dispose()
+                        raise typer.Exit(1)
 
-            await repo.update(node.id, **updates)
+                new_host = typer.prompt("Host", default=node.host)
+                new_port = typer.prompt("Port", default=str(node.port))
+                new_username = typer.prompt("Username", default=node.username)
+                change_cred = typer.confirm("Change credentials?", default=False)
+
+                updates = {
+                    "name": prompted_name,
+                    "host": new_host,
+                    "port": int(new_port),
+                    "username": new_username,
+                }
+                final_name[0] = prompted_name
+
+                if change_cred:
+                    new_auth = typer.prompt(
+                        "Auth type (password/key)", default=node.auth_type
+                    )
+                    if new_auth == "password":
+                        credential = typer.prompt("Password", hide_input=True)
+                    else:
+                        kp = typer.prompt("Path to private key file")
+                        credential = Path(kp).expanduser().read_text()
+                    cred_mgr = CredentialManager(config.shuttle_dir)
+                    updates["auth_type"] = new_auth
+                    updates["encrypted_credential"] = cred_mgr.encrypt(credential)
+
+            if updates:
+                await repo.update(node.id, **updates)
 
         await engine.dispose()
 
     asyncio.run(_edit())
-    typer.echo(f"  ● {name} updated ✓")
+    if final_name[0] != name:
+        typer.echo(f"  ● {name} → {final_name[0]} updated ✓")
+    else:
+        typer.echo(f"  ● {name} updated ✓")
+
+
+@node_app.command("rename")
+def node_rename(
+    old_name: str = typer.Argument(..., help="Current node name"),
+    new_name: str = typer.Argument(..., help="New node name"),
+) -> None:
+    """Rename an existing SSH node."""
+    cleaned_new = new_name.strip()
+    if not cleaned_new:
+        typer.secho("New node name cannot be empty.", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+
+    async def _rename() -> None:
+        from shuttle.core.config import ShuttleConfig
+        from shuttle.db.engine import create_db_engine, create_session_factory, init_db
+        from shuttle.db.repository import NodeRepo
+
+        config = ShuttleConfig()
+        db_url = config.db_url
+        if ":///" in db_url and "~" in db_url:
+            db_url = db_url.replace("~", str(Path.home()))
+
+        engine = create_db_engine(db_url)
+        await init_db(engine)
+        session_factory = create_session_factory(engine)
+
+        async with session_factory() as session:
+            repo = NodeRepo(session)
+            node = await repo.get_by_name(old_name)
+            if node is None:
+                typer.secho(
+                    f"Node '{old_name}' not found.", fg=typer.colors.RED, err=True
+                )
+                await engine.dispose()
+                raise typer.Exit(1)
+
+            if cleaned_new != node.name:
+                existing = await repo.get_by_name(cleaned_new)
+                if existing is not None:
+                    typer.secho(
+                        f"Node '{cleaned_new}' already exists.",
+                        fg=typer.colors.RED,
+                        err=True,
+                    )
+                    await engine.dispose()
+                    raise typer.Exit(1)
+                await repo.update(node.id, name=cleaned_new)
+
+        await engine.dispose()
+
+    asyncio.run(_rename())
+    typer.echo(f"  ● {old_name} → {cleaned_new} renamed ✓")
 
 
 @node_app.command("test")

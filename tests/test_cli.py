@@ -544,3 +544,119 @@ async def _seed_jump_nodes(cli_home: Path) -> None:
             jump_host_id=j.id,
         )
     await eng.dispose()
+
+
+def test_cli_node_edit_renames_interactively(
+    runner: CliRunner, cli_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with patch("shuttle.core.proxy.connect_ssh", new_callable=AsyncMock):
+        runner.invoke(
+            app,
+            [
+                "node",
+                "add",
+                "-n",
+                "old-box",
+                "-H",
+                "10.1.2.3",
+                "-u",
+                "u",
+                "--password",
+                "p",
+            ],
+        )
+
+    def fake_prompt(msg, default=None, **_):
+        if str(msg) == "Name":
+            return "new-box"
+        return default or ""
+
+    monkeypatch.setattr("shuttle.cli.typer.prompt", fake_prompt)
+    monkeypatch.setattr("shuttle.cli.typer.confirm", lambda *a, **k: False)
+
+    result = runner.invoke(app, ["node", "edit", "old-box"])
+    assert result.exit_code == 0
+    assert "old-box → new-box" in result.stdout
+
+    listed = runner.invoke(app, ["node", "list"])
+    assert "new-box" in listed.stdout
+    assert "old-box" not in listed.stdout
+
+
+def test_cli_node_edit_non_interactive_rename_and_host(
+    runner: CliRunner, cli_home: Path
+) -> None:
+    with patch("shuttle.core.proxy.connect_ssh", new_callable=AsyncMock):
+        runner.invoke(
+            app,
+            [
+                "node",
+                "add",
+                "-n",
+                "srv1",
+                "-H",
+                "10.0.0.1",
+                "-u",
+                "u",
+                "--password",
+                "p",
+            ],
+        )
+
+    result = runner.invoke(
+        app, ["node", "edit", "srv1", "--name", "prod-srv", "-H", "10.0.0.9", "-p", "2222"]
+    )
+    assert result.exit_code == 0
+    assert "srv1 → prod-srv" in result.stdout
+
+    listed = runner.invoke(app, ["node", "list"])
+    assert "prod-srv" in listed.stdout
+    assert "10.0.0.9" in listed.stdout
+    assert "2222" in listed.stdout
+    assert "srv1" not in listed.stdout
+
+
+def test_cli_node_edit_duplicate_name_fails(runner: CliRunner, cli_home: Path) -> None:
+    with patch("shuttle.core.proxy.connect_ssh", new_callable=AsyncMock):
+        runner.invoke(
+            app,
+            ["node", "add", "-n", "a", "-H", "10.0.0.1", "-u", "u", "--password", "p"],
+        )
+        runner.invoke(
+            app,
+            ["node", "add", "-n", "b", "-H", "10.0.0.2", "-u", "u", "--password", "p"],
+        )
+
+    result = runner.invoke(app, ["node", "edit", "a", "--name", "b"])
+    assert result.exit_code == 1
+    assert "already exists" in result.stdout or "already exists" in result.stderr
+
+
+def test_cli_node_rename_success_and_errors(runner: CliRunner, cli_home: Path) -> None:
+    with patch("shuttle.core.proxy.connect_ssh", new_callable=AsyncMock):
+        runner.invoke(
+            app,
+            ["node", "add", "-n", "alpha", "-H", "10.0.0.1", "-u", "u", "--password", "p"],
+        )
+        runner.invoke(
+            app,
+            ["node", "add", "-n", "beta", "-H", "10.0.0.2", "-u", "u", "--password", "p"],
+        )
+
+    # Duplicate target name fails
+    dup = runner.invoke(app, ["node", "rename", "alpha", "beta"])
+    assert dup.exit_code == 1
+    assert "already exists" in dup.stdout or "already exists" in dup.stderr
+
+    # Missing source fails
+    missing = runner.invoke(app, ["node", "rename", "ghost", "gamma"])
+    assert missing.exit_code == 1
+
+    # Valid rename succeeds
+    ok = runner.invoke(app, ["node", "rename", "alpha", "gamma"])
+    assert ok.exit_code == 0
+    assert "alpha → gamma" in ok.stdout
+
+    listed = runner.invoke(app, ["node", "list"])
+    assert "gamma" in listed.stdout
+    assert "alpha" not in listed.stdout
